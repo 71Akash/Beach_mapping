@@ -1,0 +1,71 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>HMI — AMR Tracker</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <style>
+    html,body{height:100%;margin:0}#controls{height:48px;display:flex;align-items:center;padding:6px;background:#f5f5f5;gap:8px}
+    #map{height:calc(100% - 48px)}
+    button{padding:6px 10px}
+  </style>
+</head>
+<body>
+  <div id="controls">
+    <button id="btnClear">Clear Path</button>
+    <button id="btnSave">Save Path</button>
+    <div id="info">No data</div>
+  </div>
+  <div id="map"></div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script>
+    const infoEl = document.getElementById('info');
+    const map = L.map('map').setView([0,0], 2);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{ attribution: '&copy; OpenStreetMap contributors' }).addTo(map);
+
+    const marker = L.marker([0,0]);
+    let pathCoords = [];
+    const pathLine = L.polyline(pathCoords, { weight: 4 }).addTo(map);
+
+    const socket = io();
+
+    socket.on('connect', () => infoEl.innerText = 'Connected to server');
+    socket.on('disconnect', () => infoEl.innerText = 'Disconnected');
+
+    socket.on('position', (data) => {
+      const lat = data.lat, lon = data.lon;
+      pathCoords.push([lat, lon]);
+      pathLine.setLatLngs(pathCoords);
+
+      if (!map.hasLayer(marker)) marker.addTo(map);
+      marker.setLatLng([lat, lon]);
+
+      map.setView([lat, lon], 16);
+      infoEl.innerText = `Lat ${lat.toFixed(6)}, Lon ${lon.toFixed(6)}, points: ${pathCoords.length}`;
+    });
+
+    socket.on('path', (serverPath) => {
+      // serverPath: [[lat,lon,ts], ...]
+      pathCoords = serverPath.map(p => [p[0], p[1]]);
+      pathLine.setLatLngs(pathCoords);
+      if (pathCoords.length) map.fitBounds(pathLine.getBounds());
+      infoEl.innerText = `Loaded path points: ${pathCoords.length}`;
+    });
+
+    socket.on('path-cleared', () => {
+      pathCoords = []; pathLine.setLatLngs([]); infoEl.innerText = 'Path cleared';
+    });
+
+    document.getElementById('btnClear').onclick = () => socket.emit('clear-path');
+    document.getElementById('btnSave').onclick = () => {
+      socket.emit('save-path');
+      alert('Save requested (check saved_path.json on server)');
+    };
+
+    socket.on('saved', (r) => { if (r.ok) alert('Server saved path to saved_path.json'); });
+  </script>
+</body>
+</html>

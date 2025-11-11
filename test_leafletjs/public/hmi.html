@@ -1,0 +1,357 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>AMR Dashboard</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <link rel="stylesheet" href="https://unpkg.com/leaflet/dist/leaflet.css" />
+  <script src="https://unpkg.com/leaflet/dist/leaflet.js"></script>
+  <script src="https://cdn.socket.io/4.5.4/socket.io.min.js"></script>
+  <script src="https://unpkg.com/@turf/turf@6/turf.min.js"></script>
+  <style>
+    body { margin:0; font-family: Arial, sans-serif; }
+    .tabs { display:flex; background:#333; color:white; }
+    .tab { padding:12px 20px; cursor:pointer; flex:1; text-align:center; }
+    .tab.active { background:#555; }
+    .tab-content { display:none; height:calc(100vh - 40px); }
+    .tab-content.active { display:block; }
+    #map { width:100%; height:100%; }
+    .controls {
+      position:absolute; top:50px; left:10px; z-index:1000;
+      background:white; padding:8px; border-radius:4px;
+      max-width:300px; font-size:12px;
+    }
+    button { margin:2px; }
+    #info { font-size:12px; margin-top:5px; max-height:150px; overflow:auto; }
+  </style>
+</head>
+<body>
+
+  <!-- Navigation Tabs -->
+  <div class="tabs">
+    <div class="tab active" onclick="openTab('mapTab', this)">Map & Path</div>
+    <div class="tab" onclick="openTab('cameraTab', this)">Camera</div>
+    <div class="tab" onclick="openTab('page3', this)">Page 3</div>
+    <div class="tab" onclick="openTab('page4', this)">Page 4</div>
+  </div>
+
+  <!-- Tab 1: Map -->
+  <div id="mapTab" class="tab-content active">
+    <div id="map"></div>
+    <div class="controls">
+      <button onclick="clearPoints()">Clear Points</button>
+      <button onclick="generateSpiral()">Generate Spiral</button>
+      <button onclick="startSim()">Start Simulation</button>
+      <button onclick="stopSim()">Stop Simulation</button>
+      <button onclick="savePath()">Save Path</button>
+      <button onclick="requestPath()">Request Server Path</button>
+      <button onclick="clearSpiral()">Clear Spiral</button>
+      <br/>
+      <label>Robot Width (m): <input id="robotWidth" type="number" value="0.9" style="width:60px"/></label>
+      <div id="info">Click 4 points to define area.</div>
+      <div><b>Spiral Count:</b> <span id="spiralCount">0</span></div>
+      <div><b>Total Distance:</b> <span id="totalDistance">0</span> m</div>
+      <div><b>Distance Covered:</b> <span id="distanceCovered">0</span> m</div>
+      <div><b>Progress:</b> <span id="progressPercent">0</span>%</div>
+    </div>
+  </div>
+
+  <!-- Tab 2: Camera -->
+  <!-- <div id="cameraTab" class="tab-content">
+    <div style="display:flex; height:100%; width:100%;">
+      <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; border-right:2px solid #ccc;">
+        <h3>Front Camera Feed</h3>
+        <img id="usbCam" src="1.jpg" alt="Front Camera Feed" style="width:100%; max-height:100%; border:1px solid #333;">
+      </div>
+
+      <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center;">
+        <h3>Rear Camera Feed</h3>
+        <img id="webCam" src="2.jpg" alt="Rear Camera Feed" style="width:100%; max-height:100%; border:1px solid #333;">
+      </div>
+    </div>
+</div> -->
+  <div id="cameraTab" class="tab-content" style="height:100%; width:100%;">
+  <div style="display:flex; height:100%; width:100%;">
+    <!-- USB / Front Camera -->
+    <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center; border-right:2px solid #ccc;">
+      <h3>Front Camera Feed</h3>
+      <video id="usbCam" autoplay playsinline style="width:100%; max-height:100%; border:1px solid #333;"></video>
+    </div>
+
+    <!-- Laptop / Rear Camera -->
+    <div style="flex:1; display:flex; flex-direction:column; align-items:center; justify-content:center;">
+      <h3>Rear Camera Feed ()</h3>
+      <video id="webCam" autoplay playsinline style="width:100%; max-height:100%; border:1px solid #333;"></video>
+    </div>
+  </div>
+</div>
+
+  <!-- Tab 3 -->
+  <div id="page3" class="tab-content">
+    <h2 style="padding:20px">Page 3 (Coming Soon)</h2>
+    <p style="padding:20px">This page is under development...</p>
+  </div>
+
+  <!-- Tab 4 -->
+  <div id="page4" class="tab-content">
+    <h2 style="padding:20px">Page 4 (Coming Soon)</h2>
+    <p style="padding:20px">This page is under development...</p>
+  </div>
+
+  <script>
+    // ---------- Tab Switching ----------
+    function openTab(tabId, el) {
+      document.querySelectorAll('.tab-content').forEach(tab => tab.classList.remove('active'));
+      document.querySelectorAll('.tab').forEach(tab => tab.classList.remove('active'));
+      document.getElementById(tabId).classList.add('active');
+      el.classList.add('active');
+
+      if (tabId === 'cameraTab') {
+        initCameras(); // load cameras when tab opened
+      }
+    }
+
+    // ---------- MAP LOGIC ----------
+    const socket = io();
+    const map = L.map('map').setView([13.058811, 80.283464], 19);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+      maxZoom: 22,
+      attribution: '@ OpenStreetMap contributors'
+    }).addTo(map);
+
+    let points=[], polygon=null, spiralLine=null, spiralLL=[], amrMarker=L.marker([0,0]).addTo(map),
+        trailLine=L.polyline([], {color:'orange'}).addTo(map), simTimer=null, simIdx=0, smoothSpiral=[], simulating=false;
+    let totalDistance=0, distanceCovered=0;
+
+    const infoEl=document.getElementById('info');
+
+    map.on('click', e=>{
+      if(points.length>=4) return;
+      points.push(e.latlng);
+      L.marker(e.latlng).addTo(map);
+      updateInfo();
+      if(points.length===4){
+        polygon=L.polygon(points,{color:'red'}).addTo(map);
+        updateInfo("Polygon complete. Click 'Generate Spiral'.");
+      }
+    });
+
+    function updateInfo(extra=""){
+      let msg="";
+      if(points.length>0){
+        msg+="<b>Selected Points:</b><br/>";
+        points.forEach((p,i)=> msg+=`${i+1}: ${p.lat.toFixed(6)}, ${p.lng.toFixed(6)}<br/>`);
+        if(points.length===4){
+          msg+="<br/><b>Edge Distances:</b><br/>";
+          let totalPerimeter=0;
+          for(let i=0;i<points.length;i++){
+            const p1=points[i], p2=points[(i+1)%points.length];
+            const d=turf.distance(turf.point([p1.lng,p1.lat]), turf.point([p2.lng,p2.lat]), {units:"meters"});
+            totalPerimeter+=d; msg+=`Edge ${i+1}-${(i+2>4?1:i+2)}: ${d.toFixed(2)} m<br/>`;
+          }
+          const polyCoords=points.map(p=>[p.lng,p.lat]); polyCoords.push([points[0].lng,points[0].lat]);
+          const area=turf.area(turf.polygon([polyCoords]));
+          msg+=`<br/><b>Perimeter:</b> ${totalPerimeter.toFixed(2)} m<br/><b>Area:</b> ${area.toFixed(2)} m²<br/>`;
+        }
+      }
+      if(extra) msg+="<br/>"+extra;
+      infoEl.innerHTML=msg || "Click 4 points to define area.";
+    }
+
+    function clearPoints()
+    { 
+      points=[]; 
+      if(polygon)
+      {
+        map.removeLayer(polygon); 
+        polygon=null;
+      } 
+      map.eachLayer(l=>{ if(l instanceof L.Marker && l!==amrMarker) map.removeLayer(l); }); 
+      clearSpiral();
+      updateInfo("Points cleared."); 
+    }
+    function clearSpiral()
+    { 
+      if(spiralLine)
+      { 
+        map.removeLayer(spiralLine); 
+        spiralLine=null;
+      } 
+      spiralLL=[]; 
+      trailLine.setLatLngs([]); 
+      totalDistance=0; 
+      distanceCovered=0; 
+      document.getElementById('spiralCount').textContent="0"; 
+      document.getElementById('totalDistance').textContent="0"; 
+      document.getElementById('distanceCovered').textContent="0"; 
+      document.getElementById('progressPercent').textContent="0"; 
+    }
+
+    function generatePolygonSpiral(latlngs, spacingMeters){
+      const polyCoords=latlngs.map(p=>[p.lng,p.lat]); 
+      polyCoords.push([latlngs[0].lng,latlngs[0].lat]);
+      let turfPoly=turf.polygon([polyCoords]), path=[], lastEntry=null, maxLoops=1000, loops=0;
+      while(loops<maxLoops){
+        const coords=turfPoly.geometry.coordinates[0]; 
+        if(!coords || coords.length<4) break;
+        const loop=coords.map(c=>[c[1],c[0]]);
+        if(lastEntry){
+          let bestIdx=0,bestD=Infinity;
+          for(let i=0;i<loop.length;i++){
+            const d=turf.distance(turf.point([lastEntry[1],lastEntry[0]]), turf.point([loop[i][1],loop[i][0]]), {units:'meters'});
+            if(d<bestD)
+            { 
+              bestD=d; 
+              bestIdx=i; 
+            }
+          }
+          path.push(loop[bestIdx]);
+          const rotated=loop.slice(bestIdx).concat(loop.slice(0,bestIdx));
+          rotated.forEach(p=>path.push(p));
+          lastEntry=rotated[rotated.length-1];
+        } else {
+          loop.forEach(p=>path.push(p));
+          lastEntry=loop[loop.length-1];
+        }
+        turfPoly=turf.buffer(turfPoly, -spacingMeters, {units:'meters'});
+        if(!turfPoly || !turfPoly.geometry || turfPoly.geometry.coordinates.length===0) break;
+        loops++;
+      }
+      return path;
+    }
+
+    function calculateDistance(path)
+    { 
+      let dist=0; 
+      for(let i=0;i<path.length-1;i++)
+      { 
+        dist+=turf.distance(turf.point([path[i][1],path[i][0]]), turf.point([path[i+1][1],path[i+1][0]]), {units:'meters'});
+      } 
+      return dist; 
+    }
+
+    function generateSpiral(){
+      if(points.length<4)
+      {
+        updateInfo("Need 4 points first.");
+        return;
+      }
+      const robotWidth=parseFloat(document.getElementById('robotWidth').value);
+      spiralLL=generatePolygonSpiral(points,robotWidth);
+      if(spiralLine) map.removeLayer(spiralLine);
+      spiralLine=L.polyline(spiralLL,{color:'green'}).addTo(map);
+      const spiralCount=Math.floor(spiralLL.length/points.length);
+      totalDistance=calculateDistance(spiralLL);
+      document.getElementById('spiralCount').textContent=spiralCount;
+      document.getElementById('totalDistance').textContent=totalDistance.toFixed(2);
+      socket.emit('save-path',spiralLL);
+      updateInfo(`Spiral generated with ${spiralLL.length} waypoints.`);
+    }
+
+    function interpolateLine(p1,p2,steps)
+    { 
+      const seg=[]; 
+      for(let i=1;i<=steps;i++)
+      { 
+        const lat=p1[0]+(p2[0]-p1[0])*i/steps; 
+        const lon=p1[1]+(p2[1]-p1[1])*i/steps; 
+        seg.push([lat,lon]); 
+      } 
+      return seg; 
+    }
+    function buildSmoothPath(path)
+    { 
+      const smooth=[]; 
+      for(let i=0;i<path.length-1;i++)
+      { 
+        const p1=path[i];
+        const p2=path[i+1]; 
+        smooth.push(...interpolateLine(p1,p2,20));
+      } 
+     return smooth; 
+    }
+
+    function startSim(){
+      if(!spiralLL.length)
+      { 
+        updateInfo("No spiral yet."); 
+        return;
+      }
+      if(simTimer) clearInterval(simTimer);
+      simulating=true;
+      smoothSpiral=buildSmoothPath(spiralLL);
+      simIdx=0; trailLine.setLatLngs([]); distanceCovered=0;
+      simTimer=setInterval(()=>{
+        const p=smoothSpiral[simIdx];
+        if(!p)
+        { 
+          stopSim(); 
+          return;
+        }
+        if(simIdx>0)
+        { 
+          distanceCovered+=turf.distance(turf.point([smoothSpiral[simIdx-1][1],smoothSpiral[simIdx-1][0]]), turf.point([p[1],p[0]]), {units:'meters'}); 
+        }
+        amrMarker.setLatLng(p); trailLine.addLatLng(p);
+        socket.emit('position',{lat:p[0],lon:p[1],timestamp:Date.now()});
+        const progress=(distanceCovered/totalDistance)*100;
+        document.getElementById('distanceCovered').textContent=distanceCovered.toFixed(2);
+        document.getElementById('progressPercent').textContent=progress.toFixed(1);
+        updateInfo(`Sim → ${p[0].toFixed(6)}, ${p[1].toFixed(6)} (${simIdx+1}/${smoothSpiral.length})`);
+        simIdx++; if(simIdx>=smoothSpiral.length) stopSim();
+      },50);
+    }
+    function stopSim(){ 
+      if(simTimer)
+      { 
+        clearInterval(simTimer); 
+        simTimer=null;
+      } 
+      simulating=false; 
+      updateInfo("Simulation stopped."); 
+    }
+    function savePath()
+    { 
+      if(!spiralLL.length)
+      { 
+        updateInfo("No spiral to save."); 
+        return;
+      } 
+      socket.emit('save-path',spiralLL); 
+      updateInfo("Path sent to server."); 
+    }
+    function requestPath()
+    { 
+      socket.emit('request-path'); 
+      updateInfo("Requested path from server..."); 
+    }
+    socket.on('path-data',data=>{ if(spiralLine) map.removeLayer(spiralLine); spiralLL=data; spiralLine=L.polyline(spiralLL,{color:'purple'}).addTo(map); updateInfo("Path loaded from server."); });
+
+    // ---------- CAMERA LOGIC ----------
+    async function initCameras(){
+      try{
+        const devices=await navigator.mediaDevices.enumerateDevices();
+        const videoDevices=devices.filter(d=>d.kind==="videoinput");
+        console.log("Video devices:",videoDevices);
+        if(videoDevices.length===0)
+        { 
+          alert("No cameras detected."); 
+          return; 
+        }
+
+        const usbDeviceId=videoDevices[0]?.deviceId;
+        const webDeviceId=videoDevices[1]?.deviceId;
+
+        if(usbDeviceId){
+          const usbStream=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:usbDeviceId}}});
+          document.getElementById("usbCam").srcObject=usbStream;
+        }
+        if(webDeviceId){
+          const webStream=await navigator.mediaDevices.getUserMedia({video:{deviceId:{exact:webDeviceId}}});
+          document.getElementById("webCam").srcObject=webStream;
+        }
+      }catch(err){ console.error("Camera error:",err); alert("Error accessing cameras: "+err.message); }
+    }
+  </script>
+</body>
+</html>

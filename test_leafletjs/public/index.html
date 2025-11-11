@@ -1,0 +1,98 @@
+<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>Phone — AMR Controller</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <style>
+    body{font-family:sans-serif;margin:16px}
+    button{padding:8px 12px;margin-right:8px;margin-bottom:8px}
+    #status{margin-top:8px}
+  </style>
+</head>
+<body>
+  <h3>Phone — AMR Controller</h3>
+  <div>
+    <button id="btnGpsStart">Use GPS (Start)</button>
+    <button id="btnGpsStop" disabled>Stop GPS</button>
+    <button id="btnFetch">Fetch Spiral</button>
+    <button id="btnFollow">Follow Spiral</button>
+  </div>
+  <div id="status">Disconnected…</div>
+
+  <script src="/socket.io/socket.io.js"></script>
+  <script>
+    const socket = io();
+    const statusEl = document.getElementById('status');
+
+    let watchId = null;
+    let spiral = [];      // [[lat,lon], ...]
+    let followTimer = null;
+    let followIndex = 0;
+
+    socket.on('connect', () => statusEl.textContent = 'Connected to server.');
+    socket.on('disconnect', () => statusEl.textContent = 'Disconnected.');
+
+    // Receive spiral (reply for requestPath or broadcast from HMI)
+    socket.on('spiralPath', (coords) => {
+      spiral = coords || [];
+      statusEl.textContent = `Spiral received: ${spiral.length} points.`;
+    });
+
+    // --- GPS mode ---
+    document.getElementById('btnGpsStart').onclick = () => {
+      if (!navigator.geolocation) { alert('Geolocation not supported'); return; }
+      if (followTimer) { clearInterval(followTimer); followTimer = null; }
+      followIndex = 0;
+
+      watchId = navigator.geolocation.watchPosition((pos) => {
+        const data = {
+          lat: pos.coords.latitude,
+          lon: pos.coords.longitude,
+          accuracy: pos.coords.accuracy,
+          timestamp: pos.timestamp || Date.now()
+        };
+        socket.emit('position', data);
+        statusEl.textContent = `GPS → Lat ${data.lat.toFixed(6)}, Lon ${data.lon.toFixed(6)} (acc ${Math.round(data.accuracy)}m)`;
+      }, (err) => {
+        alert('Geolocation error: ' + err.message);
+      }, { enableHighAccuracy: true, maximumAge: 0, timeout: 10000 });
+
+      this.disabled = true;
+      document.getElementById('btnGpsStop').disabled = false;
+    };
+
+    document.getElementById('btnGpsStop').onclick = () => {
+      if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+      watchId = null;
+      statusEl.textContent = 'GPS stopped.';
+      document.getElementById('btnGpsStart').disabled = false;
+      document.getElementById('btnGpsStop').disabled = true;
+    };
+
+    // --- Fetch spiral from server ---
+    document.getElementById('btnFetch').onclick = () => {
+      socket.emit('requestPath');
+      statusEl.textContent = 'Requested spiral from server…';
+    };
+
+    // --- Follow spiral (simulate motion & emit position) ---
+    document.getElementById('btnFollow').onclick = () => {
+      if (!spiral.length) { statusEl.textContent = 'No spiral loaded. Tap "Fetch Spiral" first.'; return; }
+      if (watchId !== null) { navigator.geolocation.clearWatch(watchId); watchId = null; }
+      if (followTimer) clearInterval(followTimer);
+      followIndex = 0;
+
+      // speed & tick: ~1 waypoint every 300ms; tweak for slower/faster
+      followTimer = setInterval(() => {
+        const p = spiral[followIndex];
+        if (!p) { clearInterval(followTimer); statusEl.textContent = 'Spiral complete.'; return; }
+        const data = { lat: p[0], lon: p[1], timestamp: Date.now() };
+        socket.emit('position', data);
+        statusEl.textContent = `Following spiral… ${followIndex+1}/${spiral.length}`;
+        followIndex++;
+      }, 50);
+    };
+  </script>
+</body>
+</html>
